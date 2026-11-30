@@ -5,7 +5,12 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { z } from 'zod'
-import { registerAntigravityAccount } from './antigravity.ts'
+import {
+	antigravityDataCollectionForAccount,
+	disableAntigravityDataCollection,
+	readAntigravityDataCollection,
+	registerAntigravityAccount
+} from './antigravity.ts'
 import { registerClaudeAccount } from './claude.ts'
 import { registerCodexAccount } from './codex.ts'
 import {
@@ -663,6 +668,14 @@ async function signInOauth(
 	options: { importCurrent?: boolean } = {}
 ): Promise<boolean> {
 	const authenticated = await registerIsolatedAccount(provider, options)
+	// Read the fresh agy credential now: saving over an existing account can
+	// move it to that account's secret reference.
+	const agyCredential =
+		provider === 'antigravity' && authenticated.secretReference !== null
+			? await createMacOsKeychainVault()
+					.read(authenticated.secretReference)
+					.catch(() => null)
+			: null
 	const existing = context.store
 		.listAccounts(provider)
 		.find(
@@ -695,7 +708,101 @@ async function signInOauth(
 			? `Signed in ${account.label}.\n`
 			: `Re-authenticated ${account.label}; live sessions pick it up on their next request.\n`
 	)
+	if (agyCredential !== null) {
+		await reviewAgyDataCollection(agyCredential, account.label)
+	}
 	return existing === undefined
+}
+
+const agyTelemetryFix = 'in agy run /config and set Enable Telemetry to off'
+
+// agy keeps "Enable Telemetry" per Google account on Google's side, so a newly
+// added account brings its own value. Check it right after sign-in and offer to
+// turn it off. See the UNVERIFIED note in antigravity.ts.
+async function reviewAgyDataCollection(serializedCredential: string, label: string): Promise<void> {
+	let accessToken: string | undefined
+	try {
+		accessToken = (JSON.parse(serializedCredential) as { token?: { access_token?: string } }).token
+			?.access_token
+	} catch {}
+	if (accessToken === undefined) {
+		return
+	}
+	let state: Awaited<ReturnType<typeof readAntigravityDataCollection>>
+	try {
+		state = await readAntigravityDataCollection({ accessToken })
+	} catch (error) {
+		process.stdout.write(
+			`note     could not read agy data collection for ${label} (${errorMessage(error)}); ${agyTelemetryFix} to be sure\n`
+		)
+		return
+	}
+	if (!state.optIn) {
+		process.stdout.write(
+			`ok       agy data collection is off for ${label}${state.forceDisabled ? ' (forced off by Google)' : ''}\n`
+		)
+		return
+	}
+	process.stdout.write(
+		`warning  agy data collection (Enable Telemetry) is ON for ${label}; Google may collect prompts and code sent from this account\n`
+	)
+	if (process.stdin.isTTY !== true) {
+		process.stdout.write(`         To turn it off, ${agyTelemetryFix}.\n`)
+		return
+	}
+	await handTerminalBack()
+	const readline = createInterface({ input: process.stdin, output: process.stdout })
+	let answer: string
+	try {
+		answer = stripTerminalNoise(await readline.question('Turn it off now? [Y/n] ')).toLowerCase()
+	} finally {
+		readline.close()
+	}
+	if (answer !== '' && answer !== 'y' && answer !== 'yes') {
+		process.stdout.write(`Left on. To turn it off later, ${agyTelemetryFix}.\n`)
+		return
+	}
+	try {
+		const after = await disableAntigravityDataCollection({ accessToken, project: state.project })
+		process.stdout.write(
+			after.optIn
+				? `warning  Google still reports data collection on for ${label}; ${agyTelemetryFix}\n`
+				: `ok       agy data collection is now off for ${label}; restart open agy sessions so they read the new value\n`
+		)
+	} catch (error) {
+		process.stdout.write(
+			`warning  could not turn off agy data collection for ${label} (${errorMessage(error)}); ${agyTelemetryFix}\n`
+		)
+	}
+}
+
+async function doctorAgyDataCollection(context: ApplicationContext): Promise<void> {
+	const vault = createMacOsKeychainVault()
+	for (const account of context.store.listAccounts('antigravity')) {
+		if (account.secretReference === null) {
+			continue
+		}
+		try {
+			const state = await antigravityDataCollectionForAccount({
+				reference: account.secretReference,
+				vault
+			})
+			process.stdout.write(
+				state.optIn
+					? `warning  agy      data collection (Enable Telemetry) is ON for ${account.label}; ${agyTelemetryFix}\n`
+					: `ok       agy      data collection off for ${account.label}${state.forceDisabled ? ' (forced off by Google)' : ''}\n`
+			)
+		} catch (error) {
+			const expired = error instanceof ApplicationError && error.code === 'ACCESS_TOKEN_REJECTED'
+			process.stdout.write(
+				`note     agy      could not check data collection for ${account.label}: ${
+					expired
+						? 'stored token expired; it refreshes the next time tokenmaxx uses this account'
+						: errorMessage(error)
+				}\n`
+			)
+		}
+	}
 }
 
 async function login(
@@ -1103,6 +1210,7 @@ async function doctor(context: ApplicationContext): Promise<void> {
 			}\n`
 		)
 	}
+	await doctorAgyDataCollection(context)
 	process.stdout.write(`state     ${context.paths.database}\n`)
 	const legacyDirectories = [join(context.paths.root, 'codex'), join(context.paths.root, 'claude')]
 	const legacyDetected = await Promise.all(

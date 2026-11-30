@@ -23,6 +23,8 @@ const cloudCodeBase = 'https://daily-cloudcode-pa.googleapis.com'
 const loadCodeAssistEndpoint = `${cloudCodeBase}/v1internal:loadCodeAssist`
 const fetchAvailableModelsEndpoint = `${cloudCodeBase}/v1internal:fetchAvailableModels`
 const retrieveUserQuotaSummaryEndpoint = `${cloudCodeBase}/v1internal:retrieveUserQuotaSummary`
+const getGlobalUserSettingEndpoint = `${cloudCodeBase}/v1internal:getCodeAssistGlobalUserSetting`
+const setGlobalUserSettingEndpoint = `${cloudCodeBase}/v1internal:setCodeAssistGlobalUserSetting`
 const userinfoEndpoint = 'https://www.googleapis.com/oauth2/v2/userinfo'
 const oauthTokenEndpoint = 'https://oauth2.googleapis.com/token'
 const refreshMarginMilliseconds = 120_000
@@ -1130,4 +1132,103 @@ export async function probeAntigravity(input: {
 			windows
 		}
 	}
+}
+
+// Data collection ("Enable Telemetry" in agy's /config).
+//
+// agy stores this setting on Google's side, per Google account, not in any
+// local file. agy's own client reads and writes it with
+// getCodeAssistGlobalUserSetting / setCodeAssistGlobalUserSetting, whose
+// payload carries freeTierDataCollectionOptin. Proto3 omits false values, so
+// a response without the field means the opt-in is off.
+//
+// UNVERIFIED: we have not yet confirmed that freeTierDataCollectionOptin is the
+// exact switch behind /config's "Enable Telemetry" row. An account with the
+// row off returned no opt-in field, which is consistent but not proof.
+const GlobalUserSettingSchema = z
+	.object({
+		cloudaicompanionProject: z.string().optional(),
+		freeTierDataCollectionOptin: z.boolean().optional(),
+		userDataCollectionForceDisabled: z.boolean().optional()
+	})
+	.passthrough()
+
+export interface AntigravityDataCollection {
+	/** Google may collect prompts and usage for this account. */
+	optIn: boolean
+	/** Google forces collection off (Business and Workspace accounts). */
+	forceDisabled: boolean
+	project: string | null
+}
+
+function parseDataCollection(body: unknown): AntigravityDataCollection {
+	const parsed = GlobalUserSettingSchema.parse(body)
+	const forceDisabled = parsed.userDataCollectionForceDisabled === true
+	return {
+		forceDisabled,
+		optIn: !forceDisabled && parsed.freeTierDataCollectionOptin === true,
+		project: parsed.cloudaicompanionProject ?? null
+	}
+}
+
+async function dataCollectionRequest(
+	endpoint: string,
+	accessToken: string,
+	fetchImplementation: FetchImplementation,
+	body?: Record<string, unknown>
+): Promise<AntigravityDataCollection> {
+	const response = await fetchImplementation(endpoint, {
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		headers: await cloudCodeHeaders(accessToken),
+		method: body === undefined ? 'GET' : 'POST',
+		signal: AbortSignal.timeout(10_000)
+	})
+	if (response.status === 401) {
+		throw new ApplicationError('ACCESS_TOKEN_REJECTED', 'Antigravity access token was rejected')
+	}
+	if (!response.ok) {
+		throw new ApplicationError(
+			'PROVIDER_UNREACHABLE',
+			`Antigravity user setting endpoint returned HTTP ${response.status}`
+		)
+	}
+	return parseDataCollection(await response.json())
+}
+
+export function readAntigravityDataCollection(input: {
+	accessToken: string
+	fetchImplementation?: FetchImplementation
+}): Promise<AntigravityDataCollection> {
+	return dataCollectionRequest(
+		getGlobalUserSettingEndpoint,
+		input.accessToken,
+		input.fetchImplementation ?? fetch
+	)
+}
+
+export async function disableAntigravityDataCollection(input: {
+	accessToken: string
+	project: string | null
+	fetchImplementation?: FetchImplementation
+}): Promise<AntigravityDataCollection> {
+	const fetchImplementation = input.fetchImplementation ?? fetch
+	await dataCollectionRequest(setGlobalUserSettingEndpoint, input.accessToken, fetchImplementation, {
+		...(input.project === null ? {} : { cloudaicompanionProject: input.project }),
+		freeTierDataCollectionOptin: false
+	})
+	// Read it back so callers report what Google stored, not what we sent.
+	return readAntigravityDataCollection({ accessToken: input.accessToken, fetchImplementation })
+}
+
+/** Reads the data-collection setting for a stored tokenmaxx agy account. */
+export async function antigravityDataCollectionForAccount(input: {
+	reference: string
+	vault: CredentialVault
+	fetchImplementation?: FetchImplementation
+}): Promise<AntigravityDataCollection> {
+	const credential = await readStoredCredential(input.vault, input.reference)
+	return readAntigravityDataCollection({
+		accessToken: credential.token.access_token,
+		fetchImplementation: input.fetchImplementation
+	})
 }
