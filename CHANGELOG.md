@@ -1,3 +1,4 @@
+- [2026-11-30] agy logins check Google's data-collection setting and offer to turn it off
 - [2026-11-24] detect fish, zsh, or bash shell config for antigravity routing
 - [2026-11-24] [switch antigravity integration to local HTTP proxy with mid-turn rotation](https://github.com/RubricLab/tokenmaxx/commit/99982b704caaaddb574de65c06b7f56dff0ba861)
 - [2026-11-24] [add antigravity CLI keychain switching and quota monitoring](https://github.com/RubricLab/tokenmaxx/commit/b1f906e92d920229fbfe6fea9c6c873040c60cd5)

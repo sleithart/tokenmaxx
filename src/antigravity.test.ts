@@ -6,13 +6,16 @@ import { join } from 'node:path'
 import {
 	type AntigravityAuth,
 	type AntigravityKeychain,
+	antigravityDataCollectionForAccount,
 	antigravityUpstream,
 	decodeAntigravityKeychainPayload,
+	disableAntigravityDataCollection,
 	encodeAntigravityKeychainPayload,
 	extractAntigravityQuotaSummaryWindows,
 	extractAntigravityWindows,
 	normalizeAntigravityPlan,
 	probeAntigravity,
+	readAntigravityDataCollection,
 	refreshAntigravityCredential,
 	registerAntigravityAccount,
 	syncActiveAntigravityFromKeychain
@@ -482,5 +485,104 @@ describe('antigravity shell config install', () => {
 			else process.env.TOKENMAXX_AGY_ENV_FILE = prev
 			rmSync(home, { force: true, recursive: true })
 		}
+	})
+})
+
+describe('agy data collection (Enable Telemetry)', () => {
+	const settingFetch = (body: Record<string, unknown>, status = 200) => {
+		const calls: { url: string; method: string; body: string | null }[] = []
+		const implementation = async (input: string | URL | Request, init?: RequestInit) => {
+			calls.push({
+				body: typeof init?.body === 'string' ? init.body : null,
+				method: init?.method ?? 'GET',
+				url: String(input)
+			})
+			return Response.json(body, { status })
+		}
+		return { calls, implementation }
+	}
+
+	test('treats a missing opt-in field as off (proto3 omits false)', async () => {
+		const { calls, implementation } = settingFetch({ cloudaicompanionProject: 'aicode-consumers' })
+		const state = await readAntigravityDataCollection({
+			accessToken: 'token',
+			fetchImplementation: implementation
+		})
+		expect(state).toEqual({ forceDisabled: false, optIn: false, project: 'aicode-consumers' })
+		expect(calls[0]?.url).toContain('v1internal:getCodeAssistGlobalUserSetting')
+		expect(calls[0]?.method).toBe('GET')
+	})
+
+	test('reports an opted-in account', async () => {
+		const { implementation } = settingFetch({ freeTierDataCollectionOptin: true })
+		const state = await readAntigravityDataCollection({
+			accessToken: 'token',
+			fetchImplementation: implementation
+		})
+		expect(state.optIn).toBe(true)
+	})
+
+	test('a Google force-disable wins over the opt-in flag', async () => {
+		const { implementation } = settingFetch({
+			freeTierDataCollectionOptin: true,
+			userDataCollectionForceDisabled: true
+		})
+		const state = await readAntigravityDataCollection({
+			accessToken: 'token',
+			fetchImplementation: implementation
+		})
+		expect(state).toMatchObject({ forceDisabled: true, optIn: false })
+	})
+
+	test('maps a rejected token to ACCESS_TOKEN_REJECTED', async () => {
+		const { implementation } = settingFetch({}, 401)
+		await expect(
+			readAntigravityDataCollection({ accessToken: 'stale', fetchImplementation: implementation })
+		).rejects.toMatchObject({ code: 'ACCESS_TOKEN_REJECTED' })
+	})
+
+	test('disable posts opt-in false with the project, then reads the stored value back', async () => {
+		const calls: { url: string; method: string; body: string | null }[] = []
+		let optIn = true
+		const implementation = async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input)
+			calls.push({
+				body: typeof init?.body === 'string' ? init.body : null,
+				method: init?.method ?? 'GET',
+				url
+			})
+			if (url.includes('setCodeAssistGlobalUserSetting')) {
+				optIn = JSON.parse(String(init?.body)).freeTierDataCollectionOptin
+			}
+			return Response.json({ cloudaicompanionProject: 'proj-9', freeTierDataCollectionOptin: optIn })
+		}
+		const after = await disableAntigravityDataCollection({
+			accessToken: 'token',
+			fetchImplementation: implementation,
+			project: 'proj-9'
+		})
+		expect(after.optIn).toBe(false)
+		expect(calls[0]?.url).toContain('v1internal:setCodeAssistGlobalUserSetting')
+		expect(calls[0]?.method).toBe('POST')
+		expect(JSON.parse(calls[0]?.body ?? '{}')).toEqual({
+			cloudaicompanionProject: 'proj-9',
+			freeTierDataCollectionOptin: false
+		})
+		expect(calls[1]?.url).toContain('v1internal:getCodeAssistGlobalUserSetting')
+	})
+
+	test('reads a stored account with its own access token', async () => {
+		const vault = memoryVault({ 'antigravity:acct': JSON.stringify(stored) })
+		let authorization = '' as string | null
+		const state = await antigravityDataCollectionForAccount({
+			fetchImplementation: async (_input, init) => {
+				authorization = new Headers(init?.headers).get('Authorization')
+				return Response.json({})
+			},
+			reference: 'antigravity:acct',
+			vault
+		})
+		expect(state.optIn).toBe(false)
+		expect(authorization).toBe(`Bearer ${stored.token.access_token}`)
 	})
 })
